@@ -1,0 +1,42 @@
+experiment:
+  name: exp_000_frozen_dinov3_base
+  seed: 42
+  output_dir: experiments/outputs/exp_000_frozen_dinov3_base
+
+data:
+  root: realwaste-main/RealWaste
+  image_size: 224
+  train_fraction: 0.80
+  validation_fraction: 0.10
+  test_fraction: 0.10
+  balance_target_per_class: 1200
+  augmentation_methods:
+    - color
+    - noise
+    - blur
+    - horizontal_flip
+    - random_resized_crop
+  batch_size: 32
+  num_workers: 4
+
+model:
+  architecture: architecture_0_frozen_mlp
+  hf_model_id: facebook/dinov3-vitb16-pretrain-lvd1689m
+  freeze_backbone: true
+  pooling: pooler_output
+  projection_hidden_dim: 512
+  projection_dim: 256
+  dropout: 0.20
+
+training:
+  device: auto
+  epochs: 20
+  optimizer: AdamW
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  scheduler: cosine
+  warmup_epochs: 1
+  label_smoothing: 0.10
+  gradient_clip_norm: 1.0
+  mixed_precision: true
+  early_stopping_patience: 3
