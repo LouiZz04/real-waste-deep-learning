@@ -1,0 +1,53 @@
+experiment:
+  name: exp_003_lora_dinov3_base
+  seed: 42
+  output_dir: experiments/outputs/exp_003_lora_dinov3_base
+
+data:
+  root: realwaste-main/RealWaste
+  image_size: 224
+  train_fraction: 0.80
+  validation_fraction: 0.10
+  test_fraction: 0.10
+  balance_target_per_class: null
+  on_the_fly_augmentation: true
+  augmentation_methods:
+    - color
+    - noise
+    - blur
+    - horizontal_flip
+    - random_resized_crop
+  batch_size: 32
+  num_workers: 4
+
+model:
+  architecture: architecture_3_lora_dinov3
+  hf_model_id: facebook/dinov3-vitb16-pretrain-lvd1689m
+  patch_size: 16
+  freeze_backbone: false
+  pooling: pooler_output
+  projection_hidden_dim: 512
+  projection_dim: 256
+  dropout: 0.20
+  lora:
+    enabled: true
+    r: 8
+    lora_alpha: 16
+    lora_dropout: 0.10
+    target_modules:
+      - q_proj
+      - v_proj
+
+training:
+  device: auto
+  epochs: 10
+  optimizer: AdamW
+  learning_rate: 0.001
+  lora_learning_rate: 0.0002
+  weight_decay: 0.0001
+  scheduler: cosine
+  warmup_epochs: 1
+  label_smoothing: 0.10
+  gradient_clip_norm: 1.0
+  mixed_precision: true
+  early_stopping_patience: 3

@@ -24,7 +24,7 @@ from experiments.data import (
     discover_samples,
     stratified_split,
 )
-from experiments.model import FrozenDINOv3Projector
+from experiments.model import FrozenDINOv3Projector, LoRADINOv3Projector
 
 
 def parse_args() -> argparse.Namespace:
@@ -66,18 +66,22 @@ def validate_without_model(config: dict[str, Any]) -> None:
         int(config["experiment"]["seed"]),
     )
     summary = {name: len(items) for name, items in splits.items()}
-    balanced_train = balance_training_samples(
-        splits["train"],
-        int(config["data"]["balance_target_per_class"]),
-        list(config["data"]["augmentation_methods"]),
-        int(config["experiment"]["seed"]),
-    )
-    balanced_counts = Counter(sample.class_name for sample in balanced_train)
     print(f"Classes ({len(class_names)}): {class_names}")
     print(f"Original split sizes: {summary}")
-    print(f"Training balance target: {config['data']['balance_target_per_class']}")
-    print(f"Balanced training size: {len(balanced_train):,}")
-    print(f"Balanced training counts: {dict(sorted(balanced_counts.items()))}")
+    balance_target = config["data"].get("balance_target_per_class")
+    if balance_target is not None and int(balance_target) > 0:
+        balanced_train = balance_training_samples(
+            splits["train"],
+            int(balance_target),
+            list(config["data"]["augmentation_methods"]),
+            int(config["experiment"]["seed"]),
+        )
+        balanced_counts = Counter(sample.class_name for sample in balanced_train)
+        print(f"Training balance target: {balance_target}")
+        print(f"Balanced training size: {len(balanced_train):,}")
+        print(f"Balanced training counts: {dict(sorted(balanced_counts.items()))}")
+    else:
+        print(f"Training size (unbalanced, on-the-fly aug={config['data'].get('on_the_fly_augmentation', False)}): {len(splits['train']):,}")
     print("Configuration and dataset validation passed.")
 
 
@@ -187,7 +191,7 @@ def save_training_curves(
 
 
 def run_epoch(
-    model: FrozenDINOv3Projector,
+    model: nn.Module,
     loader: torch.utils.data.DataLoader,
     criterion: nn.Module,
     device: torch.device,
@@ -195,13 +199,17 @@ def run_epoch(
     scheduler: torch.optim.lr_scheduler.LambdaLR | None = None,
     scaler: torch.amp.GradScaler | None = None,
     gradient_clip_norm: float = 1.0,
+    use_amp: bool = False,
 ) -> dict[str, float]:
     training = optimizer is not None
     model.train(training)
     total_loss = 0.0
     total_correct = 0
     total_examples = 0
-    use_amp = scaler is not None and scaler.is_enabled()
+    amp_enabled = (use_amp or (scaler is not None and scaler.is_enabled())) and (
+        device.type == "cuda"
+    )
+    autocast_device = device.type if device.type in ("cuda", "cpu") else "cpu"
 
     for batch in loader:
         pixel_values = batch["pixel_values"].to(device, non_blocking=True)
@@ -210,22 +218,27 @@ def run_epoch(
             optimizer.zero_grad(set_to_none=True)
 
         with torch.set_grad_enabled(training):
-            with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=use_amp):
+            with torch.autocast(
+                device_type=autocast_device, dtype=torch.float16, enabled=amp_enabled
+            ):
                 logits, _ = model(pixel_values)
                 loss = criterion(logits, labels)
 
             if training:
                 assert optimizer is not None
-                if use_amp:
-                    assert scaler is not None
+                if scaler is not None and scaler.is_enabled():
                     scaler.scale(loss).backward()
                     scaler.unscale_(optimizer)
-                    nn.utils.clip_grad_norm_(model.trainable_parameters(), gradient_clip_norm)
+                    nn.utils.clip_grad_norm_(
+                        model.trainable_parameters(), gradient_clip_norm
+                    )
                     scaler.step(optimizer)
                     scaler.update()
                 else:
                     loss.backward()
-                    nn.utils.clip_grad_norm_(model.trainable_parameters(), gradient_clip_norm)
+                    nn.utils.clip_grad_norm_(
+                        model.trainable_parameters(), gradient_clip_norm
+                    )
                     optimizer.step()
                 if scheduler is not None:
                     scheduler.step()
@@ -238,6 +251,32 @@ def run_epoch(
         "loss": total_loss / total_examples,
         "accuracy": total_correct / total_examples,
     }
+
+
+def build_model_from_config(
+    model_config: dict[str, Any], num_classes: int
+) -> FrozenDINOv3Projector | LoRADINOv3Projector:
+    lora_config = model_config.get("lora") or {}
+    use_lora = bool(lora_config.get("enabled", False))
+    if use_lora:
+        return LoRADINOv3Projector(
+            model_id=model_config["hf_model_id"],
+            projection_hidden_dim=int(model_config["projection_hidden_dim"]),
+            projection_dim=int(model_config["projection_dim"]),
+            num_classes=num_classes,
+            dropout=float(model_config["dropout"]),
+            lora_r=int(lora_config.get("r", 8)),
+            lora_alpha=int(lora_config.get("lora_alpha", 16)),
+            lora_dropout=float(lora_config.get("lora_dropout", 0.1)),
+            target_modules=tuple(lora_config.get("target_modules", ("q_proj", "v_proj"))),
+        )
+    return FrozenDINOv3Projector(
+        model_id=model_config["hf_model_id"],
+        projection_hidden_dim=int(model_config["projection_hidden_dim"]),
+        projection_dim=int(model_config["projection_dim"]),
+        num_classes=num_classes,
+        dropout=float(model_config["dropout"]),
+    )
 
 
 def main() -> None:
@@ -258,20 +297,27 @@ def main() -> None:
     device = choose_device(config["training"]["device"])
     processor = AutoImageProcessor.from_pretrained(config["model"]["hf_model_id"])
     loaders, metadata = build_dataloaders(config["data"], processor, seed)
-    model = FrozenDINOv3Projector(
-        model_id=config["model"]["hf_model_id"],
-        projection_hidden_dim=int(config["model"]["projection_hidden_dim"]),
-        projection_dim=int(config["model"]["projection_dim"]),
-        num_classes=len(metadata["class_names"]),
-        dropout=float(config["model"]["dropout"]),
-    ).to(device)
+    model = build_model_from_config(config["model"], len(metadata["class_names"])).to(
+        device
+    )
 
     training_config = config["training"]
-    optimizer = torch.optim.AdamW(
-        model.trainable_parameters(),
-        lr=float(training_config["learning_rate"]),
-        weight_decay=float(training_config["weight_decay"]),
-    )
+    weight_decay = float(training_config["weight_decay"])
+    head_lr = float(training_config["learning_rate"])
+    if isinstance(model, LoRADINOv3Projector):
+        lora_lr = float(training_config.get("lora_learning_rate", head_lr * 0.2))
+        optimizer = torch.optim.AdamW(
+            model.parameter_groups(
+                lora_lr=lora_lr, head_lr=head_lr, weight_decay=weight_decay
+            )
+        )
+    else:
+        optimizer = torch.optim.AdamW(
+            model.trainable_parameters(),
+            lr=head_lr,
+            weight_decay=weight_decay,
+        )
+
     epochs = int(training_config["epochs"])
     total_steps = epochs * len(loaders["train"])
     warmup_steps = int(training_config["warmup_epochs"]) * len(loaders["train"])
@@ -284,8 +330,8 @@ def main() -> None:
 
     print(f"Device: {device}")
     print(f"Split sizes: {metadata['split_sizes']}")
-    print(f"Trainable parameters: {model.trainable_parameter_count():,}")
-    print(f"Frozen backbone: {config['model']['hf_model_id']}")
+    print(f"Trainable parameters: {model.trainable_parameter_count():,} / {model.total_parameter_count():,}")
+    print(f"Backbone: {config['model']['hf_model_id']} (LoRA={isinstance(model, LoRADINOv3Projector)})")
 
     history: list[dict[str, float | int]] = []
     best_validation_accuracy = -1.0
@@ -304,9 +350,10 @@ def main() -> None:
             scheduler=scheduler,
             scaler=scaler,
             gradient_clip_norm=float(training_config["gradient_clip_norm"]),
+            use_amp=use_amp,
         )
         validation_metrics = run_epoch(
-            model, loaders["validation"], criterion, device
+            model, loaders["validation"], criterion, device, use_amp=use_amp
         )
         row = {
             "epoch": epoch,
@@ -337,6 +384,8 @@ def main() -> None:
                 },
                 output_dir / "best_head.pt",
             )
+            if isinstance(model, LoRADINOv3Projector):
+                model.save_lora_adapter(output_dir / "lora_adapter")
         else:
             epochs_without_improvement += 1
             if epochs_without_improvement >= patience:
@@ -353,10 +402,21 @@ def main() -> None:
     with (output_dir / "metadata.json").open("w", encoding="utf-8") as handle:
         json.dump(metadata, handle, indent=2)
 
-    checkpoint = torch.load(output_dir / "best_head.pt", map_location=device)
+    checkpoint = torch.load(
+        output_dir / "best_head.pt", map_location=device, weights_only=True
+    )
     model.projector.load_state_dict(checkpoint["head"]["projector"])
     model.classifier.load_state_dict(checkpoint["head"]["classifier"])
-    test_metrics = run_epoch(model, loaders["test"], criterion, device)
+    if isinstance(model, LoRADINOv3Projector):
+        from peft import PeftModel
+
+        base_backbone = model.backbone.get_base_model()
+        model.backbone = PeftModel.from_pretrained(
+            base_backbone, str(output_dir / "lora_adapter")
+        ).to(device)
+    test_metrics = run_epoch(
+        model, loaders["test"], criterion, device, use_amp=use_amp
+    )
     print(
         f"Test loss {test_metrics['loss']:.4f} | "
         f"test accuracy {test_metrics['accuracy']:.3f}"

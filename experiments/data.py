@@ -164,11 +164,15 @@ class DINOv3ImageDataset(Dataset):
         class_to_id: dict[str, int],
         processor: Any,
         image_size: int,
+        on_the_fly_methods: list[str] | None = None,
+        on_the_fly_seed: int = 42,
     ) -> None:
         self.samples = samples
         self.class_to_id = class_to_id
         self.processor = processor
         self.image_size = image_size
+        self.on_the_fly_methods = on_the_fly_methods or []
+        self.on_the_fly_seed = on_the_fly_seed
         self.epoch = 0
 
     def __len__(self) -> int:
@@ -185,6 +189,11 @@ class DINOv3ImageDataset(Dataset):
             image = augment_image(
                 image, sample.method, sample.seed + self.epoch * 1_000_003
             )
+        elif self.on_the_fly_methods:
+            aug_seed = self.on_the_fly_seed + self.epoch * 1_000_003 + index * 97
+            rng = random.Random(aug_seed)
+            method = rng.choice(self.on_the_fly_methods)
+            image = augment_image(image, method, aug_seed)
         image = image.resize(
             (self.image_size, self.image_size), Image.Resampling.BICUBIC
         )
@@ -212,12 +221,16 @@ def build_dataloaders(
         test_fraction=float(data_config["test_fraction"]),
         seed=seed,
     )
-    splits["train"] = balance_training_samples(
-        splits["train"],
-        target_per_class=int(data_config["balance_target_per_class"]),
-        methods=list(data_config["augmentation_methods"]),
-        seed=seed,
-    )
+    balance_target = data_config.get("balance_target_per_class")
+    methods = list(data_config.get("augmentation_methods", []))
+    on_the_fly = bool(data_config.get("on_the_fly_augmentation", False))
+    if balance_target is not None and int(balance_target) > 0:
+        splits["train"] = balance_training_samples(
+            splits["train"],
+            target_per_class=int(balance_target),
+            methods=methods,
+            seed=seed,
+        )
 
     datasets = {
         name: DINOv3ImageDataset(
@@ -225,6 +238,8 @@ def build_dataloaders(
             class_to_id=class_to_id,
             processor=processor,
             image_size=int(data_config["image_size"]),
+            on_the_fly_methods=methods if (name == "train" and on_the_fly) else None,
+            on_the_fly_seed=seed,
         )
         for name, split_samples in splits.items()
     }
